@@ -1,0 +1,193 @@
+--- upstream/camera.py
++++ patched/camera.py
+@@ -26,17 +26,19 @@
+     WebRTCClientConfiguration,
+     WebRTCSendMessage,
+ )
+-from homeassistant.components.stream import CONF_EXTRA_PART_WAIT_TIME
++from homeassistant.components.stream import CONF_EXTRA_PART_WAIT_TIME, Stream
+ from homeassistant.core import HomeAssistant, callback
+ from homeassistant.exceptions import HomeAssistantError
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ from homeassistant.helpers.event import async_track_point_in_utc_time
+ from homeassistant.util.dt import utcnow
+ 
++from .cctv_diagnostics import install as install_cctv_diagnostics
+ from .device_info import NestDeviceInfo
+ from .types import NestConfigEntry
+ 
+ _LOGGER = logging.getLogger(__name__)
++install_cctv_diagnostics()
+ 
+ PLACEHOLDER = Path(__file__).parent / "placeholder.png"
+ 
+@@ -172,9 +174,15 @@
+         """Initialize the camera."""
+         super().__init__(device)
+         self._create_stream_url_lock = asyncio.Lock()
++        self._recording_stream_lock = asyncio.Lock()
+         self._rtsp_live_stream_trait = device.traits[CameraLiveStreamTrait.NAME]
+         self._refresh_unsub: Callable[[], None] | None = None
+ 
++    @override
++    async def _async_get_supported_webrtc_provider(self, fn: Callable) -> None:
++        """Serve Nest through one HA HLS worker shared by viewing and recording."""
++        return None
++
+     @property
+     @override
+     def use_stream_for_stills(self) -> bool:
+@@ -193,15 +201,77 @@
+         return True
+ 
+     @override
++    async def async_create_stream(self) -> Stream | None:
++        """Use a fresh Nest session after idle or a failed recording stream."""
++        _LOGGER.debug("Nest recovery request camera=%s entity_instance=%x", self.entity_id, id(self))
++        async with self._recording_stream_lock:
++            _LOGGER.debug(
++                "Nest recovery state camera=%s entity_instance=%x stream_instance=%s outputs=%s available=%s rtsp_present=%s",
++                self.entity_id, id(self),
++                hex(id(self.stream)) if self.stream is not None else None,
++                list(self.stream.outputs()) if self.stream is not None else [],
++                self.stream.available if self.stream is not None else None,
++                self._rtsp_stream is not None,
++            )
++            if self._rtsp_stream and (
++                self.stream is None
++                or not self.stream.outputs()
++                or not self.stream.available
++            ):
++                async with self._create_stream_url_lock:
++                    if self._refresh_unsub is not None:
++                        self._refresh_unsub()
++                        self._refresh_unsub = None
++                    retire_idle_locally = (
++                        self.stream is not None
++                        and not self.stream.outputs()
++                        and self.stream.available
++                        and not self.stream.get_diagnostics().get("worker_error", 0)
++                    )
++                    previous = self._rtsp_stream
++                    self._rtsp_stream = None
++                    if self.stream is not None:
++                        old_stream = self.stream
++                        self.stream = None
++                        _LOGGER.debug("Nest recovery stopping worker camera=%s stream_instance=%x", self.entity_id, id(old_stream))
++                        await old_stream.stop()
++                        _LOGGER.debug("Nest recovery worker stopped camera=%s stream_instance=%x", self.entity_id, id(old_stream))
++                    if retire_idle_locally:
++                        _LOGGER.debug("Retired healthy idle Nest session locally for %s; token will expire", self.entity_id)
++                    else:
++                        try:
++                            _LOGGER.debug("Nest recovery stopping Google session camera=%s", self.entity_id)
++                            # The local worker is already stopped. A slow Google cleanup
++                            # must not consume most of the next recording's time budget.
++                            async with asyncio.timeout(8):
++                                await previous.stop_stream()
++                            _LOGGER.debug("Nest recovery Google session stopped camera=%s", self.entity_id)
++                        except (ApiException, TimeoutError):
++                            _LOGGER.debug("Could not close the previous Nest RTSP session")
++                    _LOGGER.debug(
++                        "Replacing idle or unavailable RTSP session for %s",
++                        self.entity_id,
++                    )
++            result = await super().async_create_stream()
++            _LOGGER.debug("Nest recovery returning stream camera=%s stream_instance=%s", self.entity_id, hex(id(result)) if result is not None else None)
++            return result
++
++    @override
+     async def stream_source(self) -> str | None:
+         """Return the source of the stream."""
+         async with self._create_stream_url_lock:
+             if not self._rtsp_stream:
+                 _LOGGER.debug("Fetching stream url")
+                 try:
+-                    self._rtsp_stream = (
+-                        await self._rtsp_live_stream_trait.generate_rtsp_stream()
+-                    )
++                    for attempt in range(2):
++                        try:
++                            self._rtsp_stream = await self._rtsp_live_stream_trait.generate_rtsp_stream()
++                            break
++                        except ApiException as err:
++                            if attempt or not ("(429)" in str(err) or "Too Many Requests" in str(err)):
++                                raise
++                            _LOGGER.warning("Nest stream generation throttled for %s; retrying once after 10 seconds", self.entity_id)
++                            await asyncio.sleep(10)
+                 except ApiException as err:
+                     raise HomeAssistantError(f"Nest API error: {err}") from err
+                 refresh = StreamRefresh(
+@@ -217,23 +287,25 @@
+ 
+     async def _async_refresh_stream(self) -> dt.datetime | None:
+         """Refresh stream to extend expiration time."""
+-        if not self._rtsp_stream:
+-            return None
+-        _LOGGER.debug("Extending RTSP stream")
+-        try:
+-            self._rtsp_stream = await self._rtsp_stream.extend_rtsp_stream()
+-        except ApiException as err:
+-            _LOGGER.debug("Failed to extend stream: %s", err)
+-            # Next attempt to catch a url will get a new one
+-            self._rtsp_stream = None
++        async with self._create_stream_url_lock:
++            if not self._rtsp_stream:
++                return None
++            _LOGGER.debug("Extending RTSP stream")
++            try:
++                self._rtsp_stream = await self._rtsp_stream.extend_rtsp_stream()
++            except ApiException as err:
++                _LOGGER.debug("Failed to extend stream: %s", err)
++                # Next attempt to catch a url will get a new one
++                self._rtsp_stream = None
++                if self.stream:
++                    await self.stream.stop()
++                    self.stream = None
++                return None
++            # Update the stream worker with the latest valid url
+             if self.stream:
+-                await self.stream.stop()
+-                self.stream = None
+-            return None
+-        # Update the stream worker with the latest valid url
+-        if self.stream:
+-            self.stream.update_source(self._rtsp_stream.rtsp_stream_url)
+-        return self._rtsp_stream.expires_at
++                self.stream.update_source(self._rtsp_stream.rtsp_stream_url)
++                _LOGGER.debug("Refreshed shared HLS source for %s", self.entity_id)
++            return self._rtsp_stream.expires_at
+ 
+     @override
+     async def async_will_remove_from_hass(self) -> None:
+@@ -241,11 +313,27 @@
+         await super().async_will_remove_from_hass()
+         if self._refresh_unsub is not None:
+             self._refresh_unsub()
++            self._refresh_unsub = None
++        if self.stream is not None:
++            retired_stream = self.stream
++            self.stream = None
++            retired_stream.set_update_callback(None)
++            retired_stream.dynamic_stream_settings.preload_stream = False
++            # An old source-update restart must not consume the shutdown signal.
++            # Version-specific HA Stream internals, checked for 2026.11.2.
++            retired_stream._fast_restart_once = False
++            try:
++                async with asyncio.timeout(15):
++                    await retired_stream.stop()
++                _LOGGER.info("Stopped retired Nest worker for %s", self.entity_id)
++            except TimeoutError:
++                _LOGGER.warning("Timed out stopping retired Nest worker for %s", self.entity_id)
+         if self._rtsp_stream:
+             try:
+-                await self._rtsp_stream.stop_stream()
+-            except ApiException as err:
+-                _LOGGER.debug("Error stopping stream: %s", err)
++                async with asyncio.timeout(8):
++                    await self._rtsp_stream.stop_stream()
++            except (ApiException, TimeoutError):
++                _LOGGER.warning("Could not retire Google Nest session for %s", self.entity_id)
+             self._rtsp_stream = None
+ 
+ 

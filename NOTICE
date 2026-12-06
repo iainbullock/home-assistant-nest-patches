@@ -1,0 +1,6 @@
+Includes modified sources from Home Assistant Core (home-assistant/core),
+Home Assistant 2026.11.2, and python-google-nest-sdm (allenporter/python-google-nest-sdm),
+as shipped in that Home Assistant image. Both upstream projects use Apache License 2.0.
+Original notices are retained. Local modifications cover Nest session lifecycle,
+recorder timestamp tolerance, event image retry/width policy and a bounded audit.
+This is an independent patch collection, not an official Home Assistant release.

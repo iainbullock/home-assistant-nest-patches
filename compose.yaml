@@ -1,0 +1,71 @@
+name: ${COMPOSE_PROJECT_NAME:-hass}
+services:
+  hass:
+    image: ghcr.io/home-assistant/home-assistant:2026.11.2@sha256:493a07e8f6530fc640223f4a0a5248f20a61ca2f718bb1d31efbf08a2c5ea28f
+    container_name: homeassistant
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, -f, 'http://localhost:8123']
+      interval: 60s
+      timeout: 20s
+      retries: 3
+      start_period: 300s
+    logging:
+      driver: json-file
+      options:
+        max-file: '3'
+        max-size: 10m
+    labels:
+      tsdproxy.enable: ${HA_PROXY_ENABLE:-false}
+      tsdproxy.name: ${HA_PROXY_NAME:-homeassistant}
+      tsdproxy.port.1: 443/https:8123/http
+      tsdproxy.dash.label: ${HA_PROXY_LABEL:-Home Assistant}
+      tsdproxy.dash.category: ${HA_PROXY_CATEGORY:-Home Automation}
+      tsdproxy.dash.icon: si/homeassistant
+    privileged: true
+    network_mode: host
+    environment:
+      TZ: ${TZ:-UTC}
+      NEST_EVENT_IMAGE_WIDTH_OVERRIDES: ${NEST_EVENT_IMAGE_WIDTH_OVERRIDES:-}
+    volumes:
+      - type: volume
+        source: config
+        target: /config
+      - type: bind
+        source: ${HA_MEDIA_ROOT:?Set HA_MEDIA_ROOT in private .env}
+        target: /mnt/local-data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HA_BACKUP_ROOT:?Set HA_BACKUP_ROOT in private .env}
+        target: /config/backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./patches/2026.11.2-r6/camera.py
+        target: /usr/src/homeassistant/homeassistant/components/nest/camera.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./patches/2026.11.2-r6/recorder.py
+        target: /usr/src/homeassistant/homeassistant/components/stream/recorder.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./patches/2026.11.2-r6/event-media.py
+        target: /usr/local/lib/python3.14/site-packages/google_nest_sdm/event_media.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./patches/2026.11.2-r6/cctv_diagnostics.py
+        target: /usr/src/homeassistant/homeassistant/components/nest/cctv_diagnostics.py
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  config:
+    external: true
+    name: ${HA_CONFIG_VOLUME:-hass}

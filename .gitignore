@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+.deploy-state/
+*.private.*
+__pycache__/
+*.pyc

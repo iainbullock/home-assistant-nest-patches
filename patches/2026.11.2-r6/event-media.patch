@@ -1,0 +1,81 @@
+--- upstream/event-media.py
++++ patched/event-media.py
+@@ -12,7 +12,10 @@
+ 
+ import asyncio
+ import datetime
++import hashlib
+ import itertools
++import json
++import os
+ import logging
+ import time
+ from abc import ABC, abstractmethod
+@@ -44,7 +47,7 @@
+     ImageEventBase,
+     session_event_image_type,
+ )
+-from .exceptions import GoogleNestException, TranscodeException
++from .exceptions import ApiException, ApiTimeoutException, GoogleNestException, TranscodeException
+ from .transcoder import Transcoder
+ 
+ __all__ = [
+@@ -431,6 +434,40 @@
+                     await self._cache_policy.store.async_remove_media(media_key)
+             await self._async_update(event_data)
+ 
++    async def _fetch_media_with_retry(self, item: EventMediaModelItem) -> None:
++        """Retry transient Google failures within a bounded Pub/Sub processing budget."""
++        try:
++            async with asyncio.timeout(12):
++                for attempt in range(3):
++                    try:
++                        await self._fetch_media(item)
++                        if attempt:
++                            self._diagnostics.increment("event.fetch_retry_recovered")
++                            _LOGGER.info("Nest event media download recovered after retry")
++                        return
++                    except ApiException as err:
++                        transient = isinstance(err, ApiTimeoutException) or any(
++                            f"({status})" in str(err) for status in (429, 500, 502, 503, 504)
++                        )
++                        if not transient or attempt == 2:
++                            raise
++                        self._diagnostics.increment("event.fetch_retry")
++                        _LOGGER.warning("Retrying transient Nest event media failure, attempt %d of 3", attempt + 2)
++                        await asyncio.sleep(attempt + 1)
++        except TimeoutError as err:
++            raise ApiTimeoutException("Event media retry budget exceeded (12 seconds)") from err
++
++    def _photo_width(self, event: ImageEventBase) -> int:
++        """Apply optional deployment-local widths without identifying any user's camera."""
++        device_tag = hashlib.sha256(self._device_id.encode()).hexdigest()[:10]
++        overrides = json.loads(os.environ.get("NEST_EVENT_IMAGE_WIDTH_OVERRIDES") or "{}")
++        kind = {CameraMotionEvent.NAME: "motion", CameraPersonEvent.NAME: "person",
++                CameraSoundEvent.NAME: "sound"}.get(event.event_type)
++        width = overrides.get(device_tag, {}).get(kind, SNAPSHOT_WIDTH_PX)
++        if type(width) is not int or not 160 <= width <= SNAPSHOT_WIDTH_PX:
++            return SNAPSHOT_WIDTH_PX
++        return width
++
+     async def _fetch_media(self, item: EventMediaModelItem) -> None:
+         """Fetch media from the server in response to a pubsub event."""
+         store = self._cache_policy.store
+@@ -479,7 +516,7 @@
+                 self._diagnostics.increment("fetch_image.skip")
+                 continue
+             event_image = await event_image_trait.generate_image(event.event_id)
+-            content = await event_image.contents(width=SNAPSHOT_WIDTH_PX)
++            content = await event_image.contents(width=self._photo_width(event))
+ 
+             # Caller will persist the media key assignment
+             media_key = store.get_image_media_key(self._device_id, event)
+@@ -705,7 +742,7 @@
+             if self._support_fetch and self._cache_policy.fetch:
+                 self._diagnostics.increment("event.fetch")
+                 try:
+-                    await self._fetch_media(model_item)
++                    await self._fetch_media_with_retry(model_item)
+                 except GoogleNestException as err:
+                     self._diagnostics.increment("event.fetch_error")
+                     failure = True

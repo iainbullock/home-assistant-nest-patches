@@ -1,0 +1,48 @@
+--- upstream/recorder.py
++++ patched/recorder.py
+@@ -1,6 +1,7 @@
+ """Provide functionality to record stream."""
+ 
+ from collections import deque
++from fractions import Fraction
+ from io import DEFAULT_BUFFER_SIZE, BytesIO
+ import logging
+ import math
+@@ -79,6 +80,8 @@
+         running_duration = 0
+ 
+         last_sequence = -math.inf
++        last_muxed_dts: dict[str, Fraction] = {}
++        skipped_packets: dict[str, int] = {}
+ 
+         def write_segment(segment: Segment) -> None:
+             """Write a segment to output."""
+@@ -159,10 +162,17 @@
+                         * packet.time_base
+                     ),
+                 )
+-                stream = output_v if packet.stream.type == "video" else output_a
++                stream_type = packet.stream.type
++                stream = output_v if stream_type == "video" else output_a
+                 assert stream
++                dts = packet.dts * packet.time_base
++                previous = last_muxed_dts.get(stream_type)
++                if previous is not None and dts <= previous:
++                    skipped_packets[stream_type] = skipped_packets.get(stream_type, 0) + 1
++                    continue
+                 packet.stream = stream
+                 output.mux(packet)
++                last_muxed_dts[stream_type] = dts
+ 
+             source.close()
+ 
+@@ -217,3 +227,9 @@
+             )
+         # Write remaining segments and close output
+         await self._hass.async_add_executor_job(finish_writing, self._segments)
++        if skipped_packets:
++            _LOGGER.warning(
++                "Skipped packets with non-increasing decode timestamps in %s: %s",
++                self.video_path,
++                skipped_packets,
++            )
